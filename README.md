@@ -1,167 +1,239 @@
-# FlightWall: Debian 13 first version
+# FlightWall Raspberry Pi appliance
 
-Displays aircraft received by an existing PiAware/dump1090-fa receiver on your LAN. The T630 runs a Python backend and serves the display to Chromium. It needs no SDR. Python uses only the standard library.
+FlightWall is a local aircraft-traffic display driven by an existing PiAware/dump1090-fa receiver. The production Raspberry Pi runs the Python backend, serves the web interface, and displays it locally in Chromium kiosk mode. The display Pi does not have an SDR; it reads aircraft data from the separate receiver on the LAN.
 
-## First run on any computer
+## Production deployment
 
-1. Copy `config.example.json` to `config.json`. Edit `receiver_url` to the working aircraft JSON URL on your PiAware. Try `http://PIAWARE-IP/skyaware/data/aircraft.json` in a browser or with `curl` first; depending on your PiAware web setup, the URL may differ. Use the PiAware IP if `.local` does not resolve.
-2. From this directory, run `python3 app.py`.
-3. Visit `http://127.0.0.1:8765`.
+Production state verified December 7, 2026:
 
-The UI reports receiver connection state. Without a known receiver location, it lists the freshest aircraft first and leaves distance blank. If `receiver_lat` and `receiver_lon` are set to numeric values, it sorts by distance. Latitude must be between -90 and 90; longitude must be between -180 and 180, and both values must be supplied together. To restrict the display to a radius, also set `max_distance_miles`, for example `60`. A plane without a fresh position cannot pass a radius filter.
+| Component | Current state |
+| --- | --- |
+| Display host | Raspberry Pi `raspberrypi`, `192.168.1.80`, ARMv7 |
+| Operating system | Raspbian GNU/Linux 12 (Bookworm) |
+| SSH and desktop account | `pi` |
+| ADS-B receiver | `192.168.1.81` |
+| Receiver feed | `http://192.168.1.81/skyaware/data/aircraft.json` |
+| Display | 1824×984 TV connected directly to the Pi |
+| Web interface | `http://192.168.1.80:8765` on the trusted LAN |
+| Installed application | `/opt/flightwall` |
+| Local configuration | `/opt/flightwall/config.json` |
+| Kiosk startup | `/home/pi/.config/openbox/autostart` |
+| Authoritative source | Windows checkout and GitHub `main` |
 
-Set `use_adsb_fi_supplement` to `true` to merge fresh aircraft positions from the personal, non-commercial adsb.fi open-data service. `adsb_fi_radius_nm` controls its search radius in nautical miles and must be from 1 to 250. Enabling it sends the configured receiver coordinates to adsb.fi. PiAware identity and fresh position fields take priority when both sources report the same ICAO hex code. Supplemental responses and positions older than 15 seconds are discarded, and an adsb.fi outage does not interrupt the local receiver display. The shared rate limiter keeps all adsb.fi requests below its public one-request-per-second limit.
+The retired Dell/T630 at `flightwall.local` / `192.168.1.151` is not part of the production installation. Do not use its services, files, or Git state to validate the wall.
+
+The Pi is not a single-purpose host. It also runs unrelated web, database, home-automation, file-sharing, and monitoring services. FlightWall maintenance must not disable or remove those services.
+
+### Important checkout status
+
+The production files are installed under `/opt/flightwall` and the relevant system locations. As of December 7, 2026, the installed runtime files match commit `363b3ea`. Documentation-only commits can advance GitHub `main` without requiring a Pi deployment.
+
+The checkout at `/home/pi/flight-wall-clone` is a legacy, dirty checkout at commit `b822734`. Its remote-tracking reference is also stale. It contains modified and untracked files and is not the authoritative deployment source. Do not run `git pull`, `git reset`, or the full installer from that checkout until its changes have been reviewed and reconciled. Production updates currently use tested, targeted file installation from the Windows checkout.
+
+The `pi` account still reports that its default password has not been changed. Change it locally with `passwd`; do not record the replacement password in this repository.
+
+## Current configuration
+
+The production configuration currently uses:
+
+- `listen_host`: `0.0.0.0`
+- `listen_port`: `8765`
+- `poll_seconds`: `5`
+- `max_aircraft`: `5`
+- `max_distance_miles`: unrestricted
+
+`config.json` is installation-specific and must not be replaced by `config.example.json` during an update. The backend never changes the PiAware receiver.
+
+## Runtime services
+
+The following units are enabled and active in production:
+
+- `flightwall.service`: Python backend and HTTP server.
+- `lightdm.service`: local graphical login and Openbox kiosk session.
+- `flightwall-hide-cursor@pi.service`: persistent XFixes cursor suppression.
+- `flightwall-resource-monitor.timer`: five-minute memory-growth sampling.
+- `flightwall-availability-monitor.timer`: one-minute HTTP and network recovery checks.
+- `faa-registry-update.timer`: nightly FAA aircraft-index refresh.
+- `NetworkManager.service`: network connectivity.
+
+Systemd feeds the Pi hardware watchdog every 30 seconds. A true operating-system stall therefore causes a hardware reset. The reboot watchdog is five minutes.
+
+### Availability recovery
+
+Availability recovery is separate from memory monitoring:
+
+- Two consecutive local HTTP failures restart `flightwall.service`.
+- Three consecutive gateway failures restart the active network manager.
+- Six continued gateway failures reboot the Pi.
+- State is stored in `/var/cache/flightwall-monitor/availability-monitor.json`.
+
+Inspect it with:
+
+```sh
+systemctl list-timers flightwall-availability-monitor.timer
+sudo journalctl -u flightwall-availability-monitor.service --no-pager
+```
+
+### Resource monitoring
+
+Every five minutes the resource monitor records available memory, swap use, Chromium proportional-set size, and backend proportional-set size. After at least six samples, it restarts only LightDM or the backend when that component exceeds both its absolute and sustained-growth thresholds. The resource monitor itself never reboots the Pi.
+
+Samples are stored in `/var/cache/flightwall-monitor/resource-monitor.samples`. Thresholds can be overridden in the optional root-owned `/etc/default/flightwall-resource-monitor` file using the environment-variable names defined at the top of `resource-monitor.sh`.
+
+```sh
+systemctl list-timers flightwall-resource-monitor.timer
+sudo journalctl -u flightwall-resource-monitor.service --no-pager
+```
+
+### SD-card write protection
+
+The kiosk exports `TMPDIR=/dev/shm` before starting Chromium. Raspbian adds `--disable-dev-shm-usage` on this Pi, and setting `TMPDIR` keeps Chromium shared-memory traffic in RAM instead of continuously writing it to SD-backed `/tmp`.
+
+Successful HTTP requests are omitted from the backend log; errors remain logged. Journald is configured with:
+
+- `SystemMaxUse=256M`
+- `SystemKeepFree=1G`
+- `MaxRetentionSec=14day`
+
+The configuration is installed at `/etc/systemd/journald.conf.d/flightwall.conf`.
+
+### FAA aircraft index
+
+`faa-registry-update.timer` checks every night at 1:00 AM local time. It downloads the FAA releasable-aircraft archive only when the local index is older than the latest expected FAA refresh. Only Mode-S hex, registration, manufacturer, and model are retained.
+
+- Index: `/var/cache/flightwall/faa-aircraft.json`
+- Metadata: `/var/cache/flightwall/faa-aircraft.meta.json`
+- Owner: `flightwall:flightwall`
+
+The root-run monitors use the separate `/var/cache/flightwall-monitor` directory so they cannot take ownership of the application cache and block FAA updates.
+
+```sh
+systemctl list-timers faa-registry-update.timer
+cat /var/cache/flightwall/faa-aircraft.meta.json
+sudo journalctl -u faa-registry-update.service --no-pager
+```
+
+## Production maintenance
+
+Connect from another machine on the trusted LAN:
+
+```sh
+ssh pi@192.168.1.80
+```
+
+Basic health checks:
+
+```sh
+uptime
+free -h
+df -h /
+vcgencmd measure_temp
+vcgencmd get_throttled
+systemctl --failed --no-pager
+systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+curl --max-time 5 http://127.0.0.1:8765/
+curl --max-time 8 http://127.0.0.1:8765/api/aircraft
+```
+
+Service checks:
+
+```sh
+systemctl is-active \
+  flightwall.service \
+  lightdm.service \
+  flightwall-hide-cursor@pi.service \
+  flightwall-resource-monitor.timer \
+  flightwall-availability-monitor.timer \
+  faa-registry-update.timer \
+  NetworkManager.service
+```
+
+Relevant logs:
+
+```sh
+sudo journalctl -u flightwall.service -n 100 --no-pager
+sudo journalctl -u lightdm.service -n 100 --no-pager
+sudo journalctl -u flightwall-hide-cursor@pi.service -n 100 --no-pager
+sudo journalctl -p warning..alert --since "24 hours ago" --no-pager
+```
+
+Before deploying a change:
+
+1. Make and test the change in the Windows checkout.
+2. Run the full unit suite.
+3. Commit and push GitHub `main`.
+4. Install only the reviewed files needed by the Pi, preserving `/opt/flightwall/config.json` and unrelated services.
+5. Restart only the affected FlightWall service.
+6. Verify the local page, API, kiosk, timers, and external LAN access.
+7. Confirm the installed files byte-match the committed source.
+
+Do not reboot as a routine first response. Capture logs and service state before restarting anything unless the Pi is unreachable.
+
+## Application behavior
+
+The UI reports receiver connection state. Without a known receiver location, it lists the freshest aircraft first and leaves distance blank. If `receiver_lat` and `receiver_lon` are set, it sorts by distance. To restrict the display to a radius, set `max_distance_miles`; aircraft without a fresh position cannot pass a radius filter.
 
 After three fresh position samples spanning at least six seconds, the distance column indicates radial motion relative to the receiver: `APPROACHING`, `MOVING AWAY`, or `CROSSING`. A rolling 30-second trend and hysteresis reduce label flicker. These labels describe movement relative to the receiver, not an airport arrival or departure.
 
-`use_adsbdb` controls lookup requests. When true, ADSBDB supplies aircraft details and routes where known. The backend keeps results in memory for 12 hours when a route exists, one hour when no route exists, six hours for an unknown aircraft, and five minutes for a temporary error. Restarting clears the lookup cache. Route data is not written into a database. Callsign route matches can be missing or inaccurate; the UI shows `-` when absent. Internet outages do not interrupt the receiver display.
+Private U.S. aircraft prefer their registration as the primary identity when no verified airline or operator is known. A transmitted flight identifier can appear as secondary information. Verified airline/operator callsigns remain primary for commercial traffic.
 
-Aircraft descriptions prefer the manufacturer and model returned by ADSBDB. When enrichment is incomplete, the backend consults SkyAware's local, static aircraft database under the receiver's `/skyaware/db/` path, then the free HexDB aircraft API, the rate-limited adsb.fi live aircraft API, and finally the local FAA aircraft index for U.S. registrations. The ICAO aircraft type in PiAware's live `t` field (for example, `B738`) remains available when enrichment has no make/model. A dash is used only when none of these sources provides a type. SkyAware database shards and HexDB results are cached for 24 hours. The SkyAware lookup stays on the LAN and remains active when `use_adsbdb` is false. `use_hexdb`, `use_adsb_fi`, and `use_faa_registry` independently control their respective fallbacks and default to true.
+### Aircraft enrichment
 
-The deployment installs `faa-registry-update.timer`. It downloads the FAA releasable aircraft archive immediately when no current index exists and checks again every night at 1:00 AM local time. Before downloading, it compares the index timestamp with the FAA's latest expected 11:30 PM Central refresh and skips the transfer when already current, so repeated deployments and reboots do not redownload the archive. Only Mode-S hex, registration, manufacturer, and model are retained in `/var/cache/flightwall/faa-aircraft.json`; owner, address, and aircraft-year fields are never written to the index. `/var/cache/flightwall/faa-aircraft.meta.json` records the last successful parse time, record count, and source URL. Updates use atomic replacement, and the backend notices the new index without a restart. Inspect the schedule with `systemctl list-timers faa-registry-update.timer`, metadata with `cat /var/cache/flightwall/faa-aircraft.meta.json`, and logs with `journalctl -u faa-registry-update.service`.
+When enabled, ADSBDB supplies aircraft details and routes. Callsign route matches can be missing or inaccurate; the UI displays `-` when no route is known. Internet outages do not interrupt the local receiver display.
 
-The deployment also installs `flightwall-resource-monitor.timer`. Every five minutes it records system memory, swap use, Chromium proportional-set size, and backend proportional-set size. After at least six samples, it restarts only LightDM or the backend when that component exceeds both an absolute memory limit and a sustained-growth limit. It never reboots the computer. Samples are retained in `/var/cache/flightwall-monitor/resource-monitor.samples`; inspect decisions with `journalctl -u flightwall-resource-monitor.service` and the schedule with `systemctl list-timers flightwall-resource-monitor.timer`. Thresholds can be overridden in the optional root-owned `/etc/default/flightwall-resource-monitor` file using the environment-variable names defined at the top of `resource-monitor.sh`.
+Aircraft descriptions prefer ADSBDB manufacturer/model data. When enrichment is incomplete, the backend checks SkyAware's static aircraft database on the receiver, HexDB, the rate-limited adsb.fi live-aircraft API, and finally the local FAA index for U.S. registrations. PiAware's live ICAO aircraft type remains available when make/model enrichment is unavailable.
 
-Availability recovery is separate from memory monitoring. `flightwall-availability-monitor.timer` checks the local display server and the default gateway every minute. Two consecutive local HTTP failures restart `flightwall.service`. Three consecutive gateway failures restart the active network manager; six failures reboot the host when network recovery did not work. State is retained in `/var/cache/flightwall-monitor/availability-monitor.json`, and decisions are logged under `flightwall-availability-monitor.service`. On systems that expose `/dev/watchdog`, systemd also feeds the hardware watchdog every 30 seconds so an operating-system stall causes a hardware reset. `/etc/default/flightwall-availability-monitor` is not required; advanced thresholds can be supplied as service environment variables using the names in `availability_monitor.py`.
+`use_adsb_fi_supplement` optionally merges fresh aircraft positions from the personal, non-commercial adsb.fi open-data service. Enabling it sends the configured receiver coordinates to adsb.fi. Local PiAware identity and fresh positions take priority. Supplemental responses and positions older than 15 seconds are discarded.
 
-The kiosk exports `TMPDIR=/dev/shm` before starting Chromium. This keeps Chromium shared-memory traffic in RAM even when Debian adds `--disable-dev-shm-usage`, preventing continuous writes to the SD card. Successful HTTP requests are omitted from the backend log; errors remain logged. Journald retention is capped at 256 MiB with at least 1 GiB kept free and a maximum retention of 14 days.
+### Airline logos
 
-`auto_download_logos` controls the automatic logo cache and defaults to true. When ADSBDB identifies an airline without a bundled asset, the backend searches Wikimedia Commons and prefers a standalone symbol. A matching corporate logo or wordmark is accepted when no symbol is available. Downloads are limited to 1 MB and validated as PNG before being saved. A failed or ambiguous search retains the ICAO-code badge and is not retried for six hours. Development downloads go into `logo-cache`; the systemd service stores them persistently in `/var/cache/flightwall/logos`. `sources.json` records the source page and asset type.
+The project includes vetted standalone SVG symbols for several common carriers; see `static/logos/README.md` for the inventory, exclusions, sources, and trademark notice. Symbols use the airline ICAO code returned by ADSBDB, such as `DAL.svg` or `AAL.svg`.
 
-## Install on Debian 13 T630
+When ADSBDB identifies an airline without a bundled asset and `auto_download_logos` is enabled, the backend searches Wikimedia Commons and prefers a standalone symbol. Downloads are limited to 1 MB and validated as PNG. The production logo cache is `/var/cache/flightwall/logos`.
 
-From the extracted project directory on the T630, with a working PiAware URL in `config.json`:
+To add a bundled carrier, place a trusted SVG in `static/logos`, name it with the uppercase ICAO code, and add that code to `BUNDLED_AIRLINE_LOGOS` in `app.py`. Do not place untrusted SVGs in this directory.
 
-### Automated deployment
+## Development
 
-For a fresh Debian 13 installation, run `flightwall-initial-deploy.sh` after the operating system is installed. It configures persistent Wi-Fi, creates the existing `kiosk` account, clones this repository to `/home/kiosk/flight-wall-clone`, and runs the full deployment:
+For a local development run:
 
-```sh
-sudo bash flightwall-initial-deploy.sh --wifi-ssid YOUR_SSID --wifi-password YOUR_PASSWORD
-```
+1. Copy `config.example.json` to `config.json`.
+2. Set `receiver_url` to a working PiAware aircraft JSON URL.
+3. Run `python3 app.py`.
+4. Open `http://127.0.0.1:8765`.
 
-The initial kiosk and SSH password is `kiosk`. Change it immediately after the first login. Avoid committing a personalized copy containing Wi-Fi credentials to source control.
-
-Log in with an administrator account, open a terminal in the project folder, and run:
-
-```sh
-sudo bash deploy.sh
-```
-
-The script creates a dedicated, non-administrator account named `kiosk` and configures it for automatic graphical login. To use a different account name, use:
-
-```sh
-sudo bash deploy.sh --kiosk-user YOUR_DESKTOP_USERNAME
-```
-
-The script installs the required Debian packages, validates `config.json`, runs the unit tests, creates the kiosk account and required device-group memberships, installs the application and systemd services with normalized read permissions, downloads and parses the initial FAA aircraft index, enables its nightly 1:00 AM timer, selects LightDM as Debian's default display manager, configures Openbox and LightDM autologin, starts the backend, and verifies both the display page and receiver API. It disables Debian's separate `unclutter-startup` X-session launcher and runs a persistent XFixes cursor-suppression service that covers the root window and every current or newly created child window. Chromium uses its basic local password store so the kiosk login does not produce a keyring prompt. The backend restarts after any exit, and the kiosk session relaunches Chromium if the browser closes or crashes. It is safe to run again for application updates. Use `--skip-packages` on later deployments to skip `apt update` and package installation. Reboot after the first deployment to verify unattended kiosk startup.
-
-### SSH maintenance access
-
-The active TV installation is the Raspberry Pi at `192.168.1.80` (`pi@192.168.1.80`, hostname `raspberrypi`). Confirm `uname -m` reports ARM and `DISPLAY=:0 xrandr --current` reports a connected display before changing its kiosk configuration. The Dell at `flightwall.local` / `192.168.1.151` is retired and is not the TV installation. Its checkout and running services do not verify the Pi's deployment state.
-
-The Pi currently has local application changes; preserve and review them before pulling or running the full installer. Cursor suppression is installed separately as `flightwall-hide-cursor@pi.service`, using `/usr/local/sbin/flightwall-hide-cursor` and the service template in `systemd/flightwall-hide-cursor@.service`.
-
-When the kiosk account does not yet have a password, the first deployment assigns the initial password `kiosk`. Rerunning deployment never overwrites a password that has subsequently been changed. The installer enables OpenSSH, disables direct root login, and restricts SSH login to the kiosk account. The account owns a checkout at `~/flight-wall-clone` and receives no general-purpose sudo permission. It can invoke only two named passwordless wrappers: `flightwall-deploy` and `flightwall-reboot`.
-
-From another computer on the same network:
-
-```sh
-ssh kiosk@DEVICE_IP
-passwd
-cd ~/flight-wall-clone
-git pull
-deploy
-sudo /usr/local/sbin/flightwall-reboot
-```
-
-The `deploy` alias skips package installation for routine updates. Use `deploy-initial` when packages must be installed or repaired; it runs the same deployment without `--skip-packages`. Both aliases are maintained in the kiosk account's `.bashrc`.
-
-When upgrading an installation created before SSH maintenance support was added, run `sudo bash deploy.sh` once without `--skip-packages`. This installs Git, OpenSSH, and sudo before the kiosk-managed checkout is prepared.
-
-Because `kiosk` can modify the repository and invoke its deployment script as root, control of the kiosk SSH account is effectively administrative access to this appliance. Use a strong unique password and do not expose TCP port 22 directly to the internet. The installer does not alter firewall rules.
-
-If the login screen still appears, collect the effective configuration and current-boot log with:
-
-```sh
-cat /etc/X11/default-display-manager
-readlink -f /etc/systemd/system/display-manager.service
-sudo lightdm --show-config
-sudo journalctl -u lightdm -b --no-pager
-```
-
-### Manual deployment
-
-```sh
-sudo apt update
-sudo apt install python3 chromium lightdm openbox x11-xserver-utils openssh-server git sudo
-sudo useradd --system --user-group --home-dir /opt/flightwall --shell /usr/sbin/nologin flightwall
-sudo mkdir -p /opt/flightwall
-sudo cp -a app.py config.json static /opt/flightwall/
-sudo chown -R root:root /opt/flightwall
-sudo chmod 644 /opt/flightwall/config.json
-sudo cp systemd/flightwall.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now flightwall.service
-systemctl status flightwall.service
-curl http://127.0.0.1:8765/api/aircraft
-```
-
-If `useradd` says the account already exists, continue. To update the application later, copy the changed files into `/opt/flightwall/` and run `sudo systemctl restart flightwall.service`. Logs: `journalctl -u flightwall.service -f`.
-
-### Kiosk on the local monitor
-
-Log in to the T630 graphical desktop as your normal user. Run:
-
-```sh
-mkdir -p ~/.config/openbox
-cp systemd/openbox-autostart ~/.config/openbox/autostart
-chmod +x ~/.config/openbox/autostart
-```
-
-On the LightDM login screen, select the **Openbox** session. On subsequent logins the screen opens Chromium in kiosk mode automatically. For unattended startup, add a LightDM autologin configuration using your actual desktop account name:
-
-```sh
-sudo mkdir -p /etc/lightdm/lightdm.conf.d
-sudoedit /etc/lightdm/lightdm.conf.d/50-flightwall.conf
-```
-
-Contents (replace `YOUR_DESKTOP_USERNAME`):
-
-```ini
-[Seat:*]
-autologin-user=YOUR_DESKTOP_USERNAME
-autologin-user-timeout=0
-autologin-session=openbox
-user-session=openbox
-```
-
-Reboot to verify the graphical session and service start. Use `Ctrl+Alt+F2` to reach a text console if kiosk setup needs changing. On the T630 keep `listen_host` at `127.0.0.1`; to view the interface from another computer while designing, set it to `0.0.0.0` on a trusted LAN and visit the T630 IP on port 8765.
-
-## Airline logos
-
-The project includes vetted standalone SVG symbols for several common carriers; see `static/logos/README.md` for the airline inventory, reviewed exclusions, sources, and trademark notice. Symbols are named by the airline ICAO code returned by ADSBDB, such as `DAL.svg` or `AAL.svg`. If a carrier has only a wordmark or an inseparable combination mark, the interface uses the same ICAO-code badge used for any missing symbol.
-
-To add another carrier, place a trusted SVG in `static/logos` (or `/opt/flightwall/static/logos` once installed), name it with the airline's uppercase ICAO code, and add that code to `BUNDLED_AIRLINE_LOGOS` in `app.py`. Do not place untrusted SVGs in this folder.
-
-## Configuration
-
-`config.json` is local to each installation. `poll_seconds` defaults to 3, `max_aircraft` to 12, `max_seen_seconds` to 45, and `max_position_age_seconds` to 90. Set `show_airport_names` to `true` to show shortened airport names beneath route identifiers or `false` for identifiers only; it defaults to `true`. `use_adsb_fi_supplement` defaults to false. `listen_port` defaults to 8765. The backend never changes the PiAware machine. `examples/aircraft.json` illustrates receiver input fields; its `now` value is deliberately zero and is not a live feed.
-
-## Tests
-
-Run the offline standard-library unit tests from the project directory:
+Run the offline standard-library unit tests with:
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-The suite uses mocked network responses, synthetic FAA archives, and temporary cache directories. It does not contact PiAware, ADSBDB, adsb.fi, FAA, or Wikimedia and does not modify the real caches.
+The tests use mocked network responses, synthetic FAA archives, and temporary cache directories. They do not contact PiAware, ADSBDB, adsb.fi, FAA, or Wikimedia and do not modify production caches.
+
+## Fresh installation
+
+The repository contains `deploy.sh` and `flightwall-initial-deploy.sh` for a fresh Debian-compatible graphical host. This is not the current production Pi maintenance workflow.
+
+Prepare a valid local `config.json`, then run:
+
+```sh
+sudo bash deploy.sh --kiosk-user YOUR_DESKTOP_USERNAME
+```
+
+The installer creates the `flightwall` service account, installs the backend and recovery services, configures LightDM/Openbox autologin, installs persistent cursor suppression, enables the FAA and monitoring timers, configures journal retention, runs the tests, and verifies the page and API. Use `--skip-packages` only for subsequent deployments after all required packages are installed.
+
+For a new host that also needs Wi-Fi and repository setup:
+
+```sh
+sudo bash flightwall-initial-deploy.sh \
+  --wifi-ssid YOUR_SSID \
+  --wifi-password YOUR_WIFI_PASSWORD
+```
+
+Never commit Wi-Fi credentials or a personalized production `config.json`.
 
 ## Source references
 
 - [dump1090-fa JSON format](https://github.com/edgeofspace/dump1090-fa/blob/master/README-json.md)
 - [ADSBDB API response documentation](https://github.com/mrjackwills/adsbdb#readme)
 - [FAA Releasable Aircraft Database](https://www.faa.gov/licenses_certificates/aircraft_certification/aircraft_registry/releasable_aircraft_download)
-- [Debian 13 Python package](https://packages.debian.org/trixie/python3)
-- [Debian 13 Chromium package](https://packages.debian.org/trixie/chromium)
