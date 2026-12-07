@@ -5,7 +5,7 @@ After=flightwall.service network.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/flightwall-availability-monitor
-CacheDirectory=flightwall
+CacheDirectory=flightwall-monitor
 CacheDirectoryMode=0755
 NoNewPrivileges=yes
 ProtectSystem=strict

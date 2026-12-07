@@ -72,7 +72,7 @@ done
 [[ "$UPGRADE_SYSTEM" == false || "$SKIP_PACKAGES" == false ]] || \
     die "--upgrade-system cannot be combined with --skip-packages"
 
-for required in app.py update_faa_registry.py resource-monitor.sh availability_monitor.py hide-cursor.py config.json static systemd/flightwall.service systemd/flightwall-hide-cursor@.service systemd/flightwall-resource-monitor.service systemd/flightwall-resource-monitor.timer systemd/flightwall-availability-monitor.service systemd/flightwall-availability-monitor.timer systemd/flightwall-watchdog.conf systemd/faa-registry-update.service systemd/faa-registry-update.timer systemd/openbox-autostart tests; do
+for required in app.py update_faa_registry.py resource-monitor.sh availability_monitor.py hide-cursor.py config.json static systemd/flightwall.service systemd/flightwall-hide-cursor@.service systemd/flightwall-resource-monitor.service systemd/flightwall-resource-monitor.timer systemd/flightwall-availability-monitor.service systemd/flightwall-availability-monitor.timer systemd/flightwall-watchdog.conf systemd/flightwall-journald.conf systemd/faa-registry-update.service systemd/faa-registry-update.timer systemd/openbox-autostart tests; do
     [[ -e "$SCRIPT_DIR/$required" ]] || die "missing project file: $required"
 done
 cd "$SCRIPT_DIR"
@@ -133,6 +133,7 @@ fi
 status "Installing Local Air Traffic application files"
 install -d -o root -g root -m 0755 "$INSTALL_DIR"
 install -d -o "$APP_USER" -g "$APP_GROUP" -m 0755 /var/cache/flightwall
+chown -R "$APP_USER:$APP_GROUP" /var/cache/flightwall
 install -o root -g root -m 0644 "$SCRIPT_DIR/app.py" "$INSTALL_DIR/app.py"
 install -o root -g root -m 0755 "$SCRIPT_DIR/update_faa_registry.py" "$INSTALL_DIR/update_faa_registry.py"
 install -o root -g root -m 0755 "$SCRIPT_DIR/resource-monitor.sh" /usr/local/sbin/flightwall-resource-monitor
@@ -163,6 +164,9 @@ install -o root -g root -m 0644 \
 install -d -o root -g root -m 0755 /etc/systemd/system.conf.d
 install -o root -g root -m 0644 \
     "$SCRIPT_DIR/systemd/flightwall-watchdog.conf" "/etc/systemd/system.conf.d/flightwall-watchdog.conf"
+install -d -o root -g root -m 0755 /etc/systemd/journald.conf.d
+install -o root -g root -m 0644 \
+    "$SCRIPT_DIR/systemd/flightwall-journald.conf" "/etc/systemd/journald.conf.d/flightwall.conf"
 
 KIOSK_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
 KIOSK_GROUP="$(id -gn "$KIOSK_USER")"
@@ -283,6 +287,11 @@ printf '/usr/sbin/lightdm\n' > /etc/X11/default-display-manager
 status "Reloading systemd service definitions"
 systemctl daemon-reload
 systemctl daemon-reexec
+
+status "Applying bounded system journal retention"
+systemctl restart systemd-journald.service
+journalctl --rotate
+journalctl --vacuum-size=256M
 
 status "Checking and, when needed, updating the FAA aircraft index"
 if ! runuser -u "$APP_USER" -- /usr/bin/python3 "$INSTALL_DIR/update_faa_registry.py" \

@@ -1033,6 +1033,7 @@ class StaticDisplayTests(unittest.TestCase):
         self.assertIn("Restart=always", service)
         self.assertIn("RestartSec=5", service)
         self.assertIn("while true; do", autostart)
+        self.assertIn("export TMPDIR=/dev/shm", autostart)
         self.assertIn("chromium --kiosk", autostart)
         self.assertIn("--password-store=basic", autostart)
         self.assertNotIn("unclutter", autostart)
@@ -1091,12 +1092,40 @@ class StaticDisplayTests(unittest.TestCase):
         self.assertIn("BACKEND_GROWTH_KB", monitor)
         self.assertIn("systemctl restart \"$unit_name\"", monitor)
         self.assertNotIn("systemctl reboot", monitor)
+        self.assertIn('/var/cache/flightwall-monitor/resource-monitor.samples', monitor)
         self.assertIn('mkdir -p -- "$(dirname -- "$STATE_FILE")"', monitor)
         self.assertNotIn('install -d -m 0755 "$(dirname -- "$STATE_FILE")"', monitor)
         self.assertIn("ExecStart=/usr/local/sbin/flightwall-resource-monitor", service)
         self.assertIn("OnUnitActiveSec=5min", timer)
         self.assertIn("OnBootSec=10min", timer)
         self.assertIn("systemctl enable --now flightwall-resource-monitor.timer", deploy)
+
+    def test_successful_http_requests_do_not_fill_the_system_journal(self):
+        handler = object.__new__(app.Handler)
+        with patch.object(app.BaseHTTPRequestHandler, "log_request") as inherited_log:
+            handler.log_request(200, 100)
+            handler.log_request(304, 0)
+            inherited_log.assert_not_called()
+
+            handler.log_request(404, 0)
+            inherited_log.assert_called_once()
+
+    def test_deploy_bounds_journal_use_and_preserves_app_cache_ownership(self):
+        deploy = (app.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        journal_config = (
+            app.ROOT / "systemd" / "flightwall-journald.conf"
+        ).read_text(encoding="utf-8")
+        resource_service = (
+            app.ROOT / "systemd" / "flightwall-resource-monitor.service"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("SystemMaxUse=256M", journal_config)
+        self.assertIn("SystemKeepFree=1G", journal_config)
+        self.assertIn("MaxRetentionSec=14day", journal_config)
+        self.assertIn("journalctl --rotate", deploy)
+        self.assertIn("journalctl --vacuum-size=256M", deploy)
+        self.assertIn('chown -R "$APP_USER:$APP_GROUP" /var/cache/flightwall', deploy)
+        self.assertIn("CacheDirectory=flightwall-monitor", resource_service)
 
 
 

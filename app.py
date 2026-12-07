@@ -1055,6 +1055,14 @@ def poll():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        try:
+            status_code = int(code)
+        except (TypeError, ValueError):
+            status_code = 500
+        if status_code >= 400:
+            super().log_request(code, size)
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/aircraft":

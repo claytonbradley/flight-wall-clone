@@ -116,11 +116,17 @@ class AvailabilityMonitorTests(unittest.TestCase):
         watchdog = (
             project_root / "systemd" / "flightwall-watchdog.conf"
         ).read_text(encoding="utf-8")
+        monitor = (project_root / "availability_monitor.py").read_text(
+            encoding="utf-8"
+        )
 
         self.assertIn(
             "ExecStart=/usr/local/sbin/flightwall-availability-monitor", service
         )
-        self.assertIn("CacheDirectory=flightwall", service)
+        self.assertIn("CacheDirectory=flightwall-monitor", service)
+        self.assertIn(
+            "/var/cache/flightwall-monitor/availability-monitor.json", monitor
+        )
         self.assertIn("OnUnitActiveSec=1min", timer)
         self.assertIn("Persistent=true", timer)
         self.assertIn("RuntimeWatchdogSec=30s", watchdog)

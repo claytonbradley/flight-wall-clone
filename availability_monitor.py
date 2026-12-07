@@ -33,7 +33,7 @@ class Settings:
             state_file=Path(
                 os.environ.get(
                     "FLIGHTWALL_AVAILABILITY_STATE_FILE",
-                    "/var/cache/flightwall/availability-monitor.json",
+                    "/var/cache/flightwall-monitor/availability-monitor.json",
                 )
             ),
             local_url=os.environ.get(
